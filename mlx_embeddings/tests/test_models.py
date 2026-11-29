@@ -489,6 +489,45 @@ class TestModels(unittest.TestCase):
             config.num_hidden_layers,
         )
 
+    def test_gemma3_text_sliding_window(self):
+        from mlx_embeddings.models import gemma3_text
+
+        config = gemma3_text.ModelArgs(
+            model_type="gemma3_text",
+            hidden_size=32,
+            num_hidden_layers=1,
+            intermediate_size=64,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=16,
+            vocab_size=64,
+            sliding_window=8,
+            sliding_window_pattern=2,
+        )
+        mx.random.seed(0)
+        model = gemma3_text.Model(config)
+        model.update(tree_map(lambda p: p.astype(mx.float32), model.parameters()))
+
+        # The only layer is a sliding layer: like transformers' bidirectional
+        # Gemma3 it sees |q - k| < sliding_window // 2 + 1 = 5, so from
+        # position 0 the token at distance 4 is inside and 5 is outside.
+        inputs = mx.array([list(range(1, 13))])
+        base = model(inputs).last_hidden_state
+        outside = model(inputs.at[0, 5].add(1)).last_hidden_state
+        inside = model(inputs.at[0, 4].add(1)).last_hidden_state
+        self.assertTrue(mx.array_equal(base[0, 0], outside[0, 0]))
+        self.assertFalse(mx.allclose(base[0, 0], inside[0, 0]))
+
+        # A short input padded far past the window matches the input alone.
+        short = [5, 6, 7]
+        alone = model(mx.array([short])).text_embeds
+        padded = model(
+            mx.array([short + [0] * 17, list(range(1, 21))]),
+            attention_mask=mx.array([[1] * 3 + [0] * 17, [1] * 20]),
+        ).text_embeds
+        self.assertFalse(mx.any(mx.isnan(padded)).item())
+        self.assertTrue(mx.allclose(alone[0], padded[0], atol=1e-5))
+
     def test_openai_privacy_filter_model(self):
         from mlx_embeddings.models import openai_privacy_filter
 

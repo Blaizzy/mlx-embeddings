@@ -24,6 +24,16 @@ class Gemma3Model(nn.Module):
         ]
         self.norm = RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
 
+    def _sliding_window_mask(self, mask: mx.array, h: mx.array) -> mx.array:
+        # Bidirectional sliding window, as in transformers' Gemma3 with
+        # use_bidirectional_attention (EmbeddingGemma): sliding layers attend to
+        # keys with |q - k| < sliding_window // 2 + 1. A finite fill keeps pad
+        # query rows from becoming fully masked (NaN) far from any real token.
+        window = self.config.sliding_window // 2 + 1
+        idx = mx.arange(h.shape[1])
+        in_window = mx.abs(idx[:, None] - idx[None, :]) < window
+        return mx.where(in_window, mask, mx.finfo(h.dtype).min).astype(h.dtype)
+
     def __call__(
         self,
         inputs: mx.array,
@@ -46,6 +56,9 @@ class Gemma3Model(nn.Module):
             j = self.config.sliding_window_pattern
             full_mask = create_attention_mask(h, cache[j - 1 : j])
             sliding_window_mask = create_attention_mask(h, cache)
+        else:
+            full_mask = mask
+            sliding_window_mask = self._sliding_window_mask(mask, h)
 
         for i, (layer, c) in enumerate(zip(self.layers, cache)):
             is_global = (
@@ -53,9 +66,7 @@ class Gemma3Model(nn.Module):
                 == self.config.sliding_window_pattern - 1
             )
 
-            if mask is not None:
-                local_mask = mask
-            elif is_global:
+            if is_global:
                 local_mask = full_mask
             else:
                 local_mask = sliding_window_mask
