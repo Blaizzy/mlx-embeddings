@@ -1,4 +1,4 @@
-from typing import Any, Dict
+from typing import Any, Dict, Optional, Union
 
 import mlx.core as mx
 
@@ -86,13 +86,17 @@ def pool_by_config(
     token_embeddings: mx.array,
     attention_mask: mx.array,
     pooling_config: Dict[str, Any],
+    prompt_length: Optional[Union[int, mx.array]] = None,
 ) -> mx.array:
     cfg = _normalize_pooling_config(pooling_config)
     mode = cfg["pooling_mode"]
-    if not cfg.get("include_prompt", True):
-        raise NotImplementedError(
-            "Prompt-aware pooling (include_prompt=False) is not supported. "
-            "This affects INSTRUCTOR-style models."
+    if not cfg.get("include_prompt", True) and prompt_length is not None:
+        # Same as sentence-transformers: exclude the first `prompt_length`
+        # positions (right padding assumed) from pooling only.
+        lengths = mx.array(prompt_length).reshape(-1, 1)
+        positions = mx.arange(attention_mask.shape[1])[None, :]
+        attention_mask = attention_mask * (positions >= lengths).astype(
+            attention_mask.dtype
         )
     if isinstance(mode, (tuple, list)):
         raise NotImplementedError(

@@ -19,6 +19,7 @@ MLX-Embeddings supports a variety of model architectures for text embedding task
 - ModernBERT (modernized bidirectional encoder-only Transformer model)
 - Qwen3 (Qwen3's embedding model)
 - Qwen3-VL (multimodal Qwen3-VL embedding and reranking model)
+- Youtu-Embedding (tencent/Youtu-Embedding)
 - Llama Bidirectional (Llama-based bidirectional embedding models, e.g. NVIDIA NV-Embed)
 - Llama Nemotron VL (multimodal vision-language embedding model with SigLIP vision + bidirectional Llama)
 - OpenAI Privacy Filter (bidirectional GPT-OSS variant for PII token classification with sparse MoE, GQA + attention sinks, and YARN RoPE)
@@ -102,6 +103,26 @@ scores = model.process(inputs, processor=processor)
 mx.eval(scores)
 print(scores.shape)  # (3,)
 print(scores)
+```
+
+### Youtu-Embedding
+
+Youtu-Embedding uses mean pooling and skips the instruction tokens of queries. Documents need no instruction; for queries pass `prompt_length` (instruction length, including special tokens) to the model call.
+
+```python
+from mlx_embeddings.utils import generate, load
+
+model, tokenizer = load("tencent/Youtu-Embedding")  # or a converted local path
+
+# Documents
+docs = generate(model, tokenizer, ["MLX runs on Apple silicon."], max_length=512)
+doc_embeds = docs.text_embeds
+
+# Queries: the instruction is excluded from pooling, but still seen by attention
+instruction = "Instruction: Given a search query, retrieve passages that answer the question \nQuery:"
+prompt_length = len(tokenizer(instruction)["input_ids"])
+inputs = tokenizer(instruction + "what runs on Apple silicon?", return_tensors="mlx")
+query_embeds = model(**inputs, prompt_length=prompt_length).text_embeds
 ```
 
 ### Single Item Embedding
