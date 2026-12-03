@@ -540,6 +540,46 @@ class TestModels(unittest.TestCase):
             config.num_hidden_layers,
         )
 
+    def test_utu_model(self):
+        from mlx_embeddings.models import utu
+
+        config = utu.ModelArgs.from_dict(
+            dict(
+                model_type="utu",
+                architectures=["UTUModel"],
+                auto_map={"AutoModel": "modeling_youtu.UTUModel"},
+                mlp_bias=False,
+                hidden_size=64,
+                num_hidden_layers=2,
+                intermediate_size=128,
+                num_attention_heads=4,
+                num_key_value_heads=2,
+                head_dim=16,
+                vocab_size=1000,
+                rms_norm_eps=1e-8,
+            )
+        )
+        model = utu.Model(config)
+
+        self.model_test_runner(
+            model,
+            config.model_type,
+            config.num_hidden_layers,
+        )
+
+        inputs = mx.array([[1, 2, 3, 4, 5]])
+        plain = model(inputs).text_embeds
+        np.testing.assert_allclose(
+            model(inputs, prompt_length=0).text_embeds, plain, atol=1e-5
+        )
+        masked = model(inputs, prompt_length=2).text_embeds
+        self.assertFalse(mx.allclose(masked, plain, atol=1e-4).item())
+
+        # plain pooling equals the mean of the final hidden states, L2 normalized
+        hidden = model(inputs).last_hidden_state.mean(axis=1)
+        expected = hidden / mx.linalg.norm(hidden, axis=-1, keepdims=True)
+        np.testing.assert_allclose(plain, expected, atol=1e-5)
+
     def test_qwen3_vl_model(self):
         from mlx_embeddings.models import qwen3_vl
 

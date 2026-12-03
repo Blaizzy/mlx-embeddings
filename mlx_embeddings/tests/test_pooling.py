@@ -198,6 +198,45 @@ class TestPoolByConfig:
             )
             assert result.shape == (batch_size, embedding_dimension), f"mode={mode!r}"
 
+    def test_include_prompt_false_excludes_prompt_tokens(self):
+        token_embeddings = mx.random.normal((2, 5, 4))
+        attention_mask = mx.array([[1, 1, 1, 1, 1], [1, 1, 1, 0, 0]])
+        cfg = {"pooling_mode": "mean", "include_prompt": False}
+        result = pool_by_config(token_embeddings, attention_mask, cfg, prompt_length=2)
+        expected = mean_pooling(
+            token_embeddings, mx.array([[0, 0, 1, 1, 1], [0, 0, 1, 0, 0]])
+        )
+        np.testing.assert_allclose(result, expected, atol=1e-6)
+        # no prompt given: pools normally
+        np.testing.assert_allclose(
+            pool_by_config(token_embeddings, attention_mask, cfg),
+            mean_pooling(token_embeddings, attention_mask),
+            atol=1e-6,
+        )
+        # prompts are kept when include_prompt is True
+        np.testing.assert_allclose(
+            pool_by_config(
+                token_embeddings,
+                attention_mask,
+                {"pooling_mode": "mean", "include_prompt": True},
+                prompt_length=2,
+            ),
+            mean_pooling(token_embeddings, attention_mask),
+            atol=1e-6,
+        )
+
+    def test_include_prompt_false_per_row_prompt_length(self):
+        token_embeddings = mx.random.normal((2, 5, 4))
+        attention_mask = mx.ones((2, 5), dtype=mx.int32)
+        cfg = {"pooling_mode": "mean", "include_prompt": False}
+        result = pool_by_config(
+            token_embeddings, attention_mask, cfg, prompt_length=mx.array([1, 3])
+        )
+        expected = mean_pooling(
+            token_embeddings, mx.array([[0, 1, 1, 1, 1], [0, 0, 0, 1, 1]])
+        )
+        np.testing.assert_allclose(result, expected, atol=1e-6)
+
     def test_invalid_mode_raises(self):
         token_embeddings = mx.random.normal((1, 4, 4))
         attention_mask = mx.ones((1, 4))
