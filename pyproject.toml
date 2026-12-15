@@ -32,10 +32,18 @@ classifiers = [
 [project.optional-dependencies]
 all = [
     "mlx-embeddings[extra]",
+    "mlx-embeddings[audio]",
 ]
 
 extra = [
     "pandas",
+]
+
+# Audio files and video files (with or without their soundtrack) for
+# WeMM-Embedding-Omni (qwen3_5). Waveform arrays and video frames need neither.
+audio = [
+    "soundfile>=0.12",
+    "av>=12",
 ]
 
 dev = [

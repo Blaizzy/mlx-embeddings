@@ -6,10 +6,13 @@ from mlx_vlm.models.qwen3_5 import Model as Qwen3_5Backbone
 from mlx_vlm.models.qwen3_5 import ModelConfig, TextConfig, VisionConfig
 
 from ..base import BaseModelArgs, BaseModelOutput, normalize_embeddings
+from .audio import AudioEncoder
 
-# Checkpoint tensors that the embedding forward does not use: the WeMM audio tower
-# (Whisper encoder + Q-Former) and the contrastive-loss temperature.
-UNUSED_WEIGHT_PREFIXES = ("model.audio.", "audio_tower.", "logit_scale")
+# The contrastive-loss temperature is a training-only tensor.
+UNUSED_WEIGHT_PREFIXES = ("logit_scale",)
+# Audio tower tensors: ``model.audio.*`` in the original checkpoint,
+# ``audio_tower.*`` once converted.
+AUDIO_WEIGHT_PREFIXES = ("model.audio.", "audio_tower.")
 
 
 def build_qwen3_5_config(vlm_config: Dict[str, Any]) -> ModelConfig:
@@ -80,19 +83,40 @@ class Model(Qwen3_5Backbone):
     """Qwen3.5 (gated-delta + gated-attention hybrid with a Qwen3-VL vision tower)
     as a last-token embedding model, e.g. Tencent's WeMM-Embedding-Omni.
 
-    Text, image and video-frame inputs share one forward: vision features are
-    scattered into the image/video pad tokens, positions use interleaved M-RoPE,
-    and the embedding is the final hidden state of the last token (the
-    ``<embedding>`` token for WeMM checkpoints).
+    Text, image, video and audio share one forward: vision features are scattered
+    into the image/video pad tokens, audio features (Whisper encoder + Q-Former)
+    into the audio pad tokens, positions use interleaved M-RoPE (audio tokens
+    advance like text), and the embedding is the final hidden state of the last
+    token (the ``<embedding>`` token for WeMM checkpoints).
     """
 
     def __init__(self, config: ModelArgs):
         self.args = config
         super().__init__(build_qwen3_5_config(config.vlm_config))
+        audio_config = config.vlm_config.get("audio_config")
+        self.audio_token_id = config.vlm_config.get("audio_token_id")
+        if audio_config and self.audio_token_id is not None:
+            self.audio_tower = AudioEncoder(audio_config)
 
     @property
     def visual(self):
         return self.vision_tower
+
+    def _scatter_features(
+        self,
+        inputs_embeds: mx.array,
+        input_ids: mx.array,
+        features: mx.array,
+        token_id: int,
+    ) -> mx.array:
+        inputs_embeds, _ = self.merge_input_ids_with_image_features(
+            features.astype(inputs_embeds.dtype),
+            inputs_embeds,
+            input_ids,
+            token_id,
+            token_id,
+        )
+        return inputs_embeds
 
     def _scatter_vision_features(
         self,
@@ -104,14 +128,7 @@ class Model(Qwen3_5Backbone):
     ) -> mx.array:
         dtype = self.vision_tower.patch_embed.proj.weight.dtype
         features, _ = self.vision_tower(pixel_values.astype(dtype), grid_thw)
-        inputs_embeds, _ = self.merge_input_ids_with_image_features(
-            features.astype(inputs_embeds.dtype),
-            inputs_embeds,
-            input_ids,
-            token_id,
-            token_id,
-        )
-        return inputs_embeds
+        return self._scatter_features(inputs_embeds, input_ids, features, token_id)
 
     def get_inputs_embeds(
         self,
@@ -120,9 +137,11 @@ class Model(Qwen3_5Backbone):
         pixel_values_videos: Optional[mx.array] = None,
         image_grid_thw: Optional[mx.array] = None,
         video_grid_thw: Optional[mx.array] = None,
+        audio_features: Optional[mx.array] = None,
     ) -> mx.array:
         # The backbone takes a single pixel tensor; embedding batches may mix
-        # images and videos, so each modality is encoded and scattered on its own.
+        # images, videos and audio, so each modality is encoded and scattered on
+        # its own.
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
         if pixel_values is not None:
             inputs_embeds = self._scatter_vision_features(
@@ -140,6 +159,17 @@ class Model(Qwen3_5Backbone):
                 video_grid_thw,
                 self.config.video_token_id,
             )
+        if audio_features is not None:
+            if "audio_tower" not in self:
+                raise ValueError(
+                    "This checkpoint has no audio tower, so it cannot embed audio."
+                )
+            inputs_embeds = self._scatter_features(
+                inputs_embeds,
+                input_ids,
+                self.audio_tower(audio_features),
+                self.audio_token_id,
+            )
         return inputs_embeds
 
     def __call__(
@@ -152,6 +182,7 @@ class Model(Qwen3_5Backbone):
         pixel_values_videos: Optional[mx.array] = None,
         image_grid_thw: Optional[mx.array] = None,
         video_grid_thw: Optional[mx.array] = None,
+        audio_features: Optional[mx.array] = None,
         **kwargs,
     ) -> ModelOutput:
         del kwargs
@@ -165,6 +196,7 @@ class Model(Qwen3_5Backbone):
                 pixel_values_videos=pixel_values_videos,
                 image_grid_thw=image_grid_thw,
                 video_grid_thw=video_grid_thw,
+                audio_features=audio_features,
             )
 
         if position_ids is None:
@@ -218,12 +250,38 @@ class Model(Qwen3_5Backbone):
         return self.embed(inputs, processor, **kwargs)
 
     def sanitize(self, weights):
-        weights = {
-            key: value
-            for key, value in weights.items()
-            if not key.startswith(UNUSED_WEIGHT_PREFIXES)
-        }
-        return super().sanitize(weights)
+        audio, rest = {}, {}
+        for key, value in weights.items():
+            if key.startswith(UNUSED_WEIGHT_PREFIXES):
+                continue
+            prefix = next((p for p in AUDIO_WEIGHT_PREFIXES if key.startswith(p)), None)
+            if prefix is None:
+                rest[key] = value
+            else:
+                audio[key[len(prefix) :]] = value
+        weights = super().sanitize(rest)
+        if "audio_tower" in self:
+            if audio:
+                audio = AudioEncoder.sanitize(audio)
+                weights.update({f"audio_tower.{k}": v for k, v in audio.items()})
+            else:
+                # A conversion without the audio tower still loads for text,
+                # image and video; audio inputs then raise a clear error.
+                self.pop("audio_tower")
+        return weights
+
+    @property
+    def quant_predicate(self):
+        # The audio tower (108 M parameters) stays unquantized: it computes in
+        # float32 to match the reference, and quantizing it would undo that.
+        base = super().quant_predicate
+
+        def predicate(path, module):
+            if path.startswith("audio_tower"):
+                return False
+            return True if base is None else base(path, module)
+
+        return predicate
 
 
 def truncate_embeddings(embeddings: mx.array, dimension: int) -> mx.array:
