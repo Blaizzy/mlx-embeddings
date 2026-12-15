@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 
 """Tests for `mlx_embeddings` package."""
+
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -52,6 +53,72 @@ class TestModels(unittest.TestCase):
         }
         config.update(extra)
         return config
+
+    def _qwen3_5_embedding_config(self, **extra):
+        config = {
+            "model_type": "qwen3_5",
+            "architectures": ["WeMMEmbeddingOmniModel"],
+            "text_config": {
+                "model_type": "qwen3_5_text",
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "linear_num_value_heads": 1,
+                "linear_num_key_heads": 1,
+                # The fused gated-delta kernel works on 32-wide key heads.
+                "linear_key_head_dim": 32,
+                "linear_value_head_dim": 32,
+                "linear_conv_kernel_dim": 4,
+                "num_hidden_layers": 2,
+                "full_attention_interval": 2,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 1,
+                "head_dim": 8,
+                "rms_norm_eps": 1e-6,
+                "vocab_size": 64,
+                "max_position_embeddings": 128,
+                "tie_word_embeddings": True,
+                "rope_parameters": {
+                    "rope_type": "default",
+                    "mrope_section": [2, 1, 1],
+                    "mrope_interleaved": True,
+                    "rope_theta": 10000.0,
+                    "partial_rotary_factor": 1.0,
+                },
+            },
+            "vision_config": {
+                "model_type": "qwen3_5",
+                "depth": 1,
+                "hidden_size": 16,
+                "intermediate_size": 32,
+                "out_hidden_size": 16,
+                "num_heads": 2,
+                "patch_size": 2,
+                "in_channels": 3,
+                "spatial_merge_size": 2,
+                "temporal_patch_size": 2,
+                "num_position_embeddings": 4,
+                "deepstack_visual_indexes": [],
+            },
+            "image_token_id": 63,
+            "video_token_id": 62,
+            "vision_start_token_id": 61,
+            "vision_end_token_id": 60,
+            "embedding_dimension": 16,
+            "matryoshka_dimensions": [4, 8, 16],
+            "vocab_size": 64,
+        }
+        config.update(extra)
+        return config
+
+    def _qwen3_5_model(self):
+        from mlx_embeddings.models import qwen3_5
+
+        mx.random.seed(0)
+        config = qwen3_5.ModelArgs.from_dict(self._qwen3_5_embedding_config())
+        model = qwen3_5.Model(config)
+        model.update(tree_map(lambda p: p.astype(mx.float32), model.parameters()))
+        model.eval()
+        return model
 
     def model_test_runner(
         self,
@@ -723,6 +790,198 @@ class TestModels(unittest.TestCase):
         self.assertEqual(scores.shape, (1,))
         self.assertTrue(mx.all(scores >= 0.0).item())
         self.assertTrue(mx.all(scores <= 1.0).item())
+
+    def test_qwen3_5_embedding_model(self):
+        model = self._qwen3_5_model()
+        self.assertEqual(len(model.language_model.model.layers), 2)
+
+        input_ids = mx.array([[1, 2, 3, 4, 59]], dtype=mx.int32)
+        outputs = model(input_ids=input_ids, attention_mask=mx.ones((1, 5)))
+
+        self.assertEqual(outputs.last_hidden_state.shape, (1, 5, 16))
+        self.assertEqual(outputs.text_embeds.shape, (1, 16))
+        self.assertEqual(outputs.text_embeds.dtype, mx.float32)
+        self.assertTrue(
+            mx.allclose(mx.linalg.norm(outputs.text_embeds, axis=-1), mx.ones((1,)))
+        )
+        # Last-token pooling, rounded through bfloat16 as in the reference.
+        expected = outputs.last_hidden_state[:, -1].astype(mx.bfloat16)
+        self.assertTrue(mx.allclose(outputs.pooler_output, expected.astype(mx.float32)))
+
+    def test_qwen3_5_embedding_model_right_padded_batch(self):
+        model = self._qwen3_5_model()
+
+        short = [5, 6, 59]
+        long = [1, 2, 3, 4, 5, 6, 59]
+        single = [
+            model(input_ids=mx.array([ids], dtype=mx.int32)).text_embeds[0]
+            for ids in (short, long)
+        ]
+        batch = model(
+            input_ids=mx.array([short + [0] * 4, long], dtype=mx.int32),
+            attention_mask=mx.array([[1] * 3 + [0] * 4, [1] * 7]),
+        ).text_embeds
+
+        self.assertTrue(mx.allclose(batch[0], single[0], atol=2e-3))
+        self.assertTrue(mx.allclose(batch[1], single[1], atol=2e-3))
+
+    def test_qwen3_5_embedding_model_image_and_video(self):
+        model = self._qwen3_5_model()
+
+        # One image (grid 1x2x2 -> 1 merged token) and one 2-frame video group.
+        image_ids = [1, 61, 63, 60, 2, 59]
+        video_ids = [1, 61, 7, 61, 62, 60, 60, 2, 59]
+        image_ids = image_ids + [0] * (len(video_ids) - len(image_ids))
+        outputs = model(
+            input_ids=mx.array([image_ids, video_ids], dtype=mx.int32),
+            attention_mask=mx.array([[1] * 6 + [0] * 3, [1] * 9]),
+            pixel_values=mx.random.normal((4, 3 * 2 * 2 * 2)),
+            image_grid_thw=mx.array([[1, 2, 2]], dtype=mx.int32),
+            pixel_values_videos=mx.random.normal((4, 3 * 2 * 2 * 2)),
+            video_grid_thw=mx.array([[1, 2, 2]], dtype=mx.int32),
+        )
+
+        self.assertEqual(outputs.last_hidden_state.shape, (2, 9, 16))
+        self.assertEqual(outputs.text_embeds.shape, (2, 16))
+        self.assertTrue(
+            mx.allclose(mx.linalg.norm(outputs.text_embeds, axis=-1), mx.ones((2,)))
+        )
+
+    def test_qwen3_5_embedding_model_sanitize(self):
+        model = self._qwen3_5_model()
+        weights = {
+            "model.language_model.embed_tokens.weight": mx.zeros((64, 16)),
+            "model.language_model.norm.weight": mx.zeros((16,)),
+            "model.language_model.layers.0.linear_attn.conv1d.weight": mx.zeros(
+                (96, 1, 4)
+            ),
+            "model.visual.patch_embed.proj.weight": mx.zeros((16, 3, 2, 2, 2)),
+            "model.audio.layers.0.fc1.weight": mx.zeros((4, 4)),
+            "logit_scale.weight": mx.zeros(()),
+            "mtp.fc.weight": mx.zeros((4, 4)),
+        }
+
+        sanitized = model.sanitize(weights)
+
+        self.assertEqual(
+            set(sanitized),
+            {
+                "language_model.model.embed_tokens.weight",
+                "language_model.model.norm.weight",
+                "language_model.model.layers.0.linear_attn.conv1d.weight",
+                "vision_tower.patch_embed.proj.weight",
+            },
+        )
+        self.assertEqual(
+            sanitized["language_model.model.layers.0.linear_attn.conv1d.weight"].shape,
+            (96, 4, 1),
+        )
+        self.assertEqual(
+            sanitized["vision_tower.patch_embed.proj.weight"].shape, (16, 2, 2, 2, 3)
+        )
+        # Qwen3.5 checkpoints store RMSNorm weights as offsets from 1.
+        self.assertTrue(
+            mx.all(sanitized["language_model.model.norm.weight"] == 1.0).item()
+        )
+
+    def test_qwen3_5_processor_builds_reference_prompts(self):
+        from PIL import Image
+
+        from mlx_embeddings.models import qwen3_5
+
+        vocab = {
+            "<embedding>": 59,
+            "<|image_pad|>": 63,
+            "<|video_pad|>": 62,
+            "<|vision_start|>": 61,
+            "<|vision_end|>": 60,
+        }
+
+        class DummyTokenizer:
+            pad_token_id = 0
+
+            def __init__(self):
+                self.prompts = []
+
+            def convert_tokens_to_ids(self, token):
+                return vocab[token]
+
+            def encode(self, prompt, add_special_tokens=False):
+                self.prompts.append(prompt)
+                return [1] * (2 + prompt.count("<|image_pad|>"))
+
+        tokenizer = DummyTokenizer()
+        processor = qwen3_5.Processor(
+            tokenizer,
+            patch_size=2,
+            merge_size=2,
+            image_min_tokens=1,
+            image_max_tokens=64,
+            video_min_tokens_per_frame=1,
+            video_max_tokens_per_frame=4,
+        )
+
+        frames = [Image.new("RGB", (16, 8), (i * 60, 0, 0)) for i in range(3)]
+        batch = processor.prepare_embedding_inputs(
+            [
+                {"text": "hello \n", "instruction": "Find it"},
+                {"image": np.zeros((12, 8, 3), dtype=np.uint8)},
+                {"video": frames, "fps": 1.0},
+            ]
+        )
+
+        text_prompt, image_prompt, video_prompt = tokenizer.prompts
+        self.assertEqual(text_prompt, "<|im_start|>user\nFind it\nhello<|im_end|>")
+        self.assertEqual(
+            image_prompt,
+            "<|im_start|>user<|vision_start|>"
+            + "<|image_pad|>" * 6
+            + "<|vision_end|><|im_end|>",
+        )
+        # 3 frames are padded to 4 (two groups), resized to 8x16 -> 2x4 merged tokens,
+        # and each group is labelled with its midpoint.
+        group = "<|vision_start|>" + "<|video_pad|>" * 2 + "<|vision_end|>"
+        self.assertEqual(
+            video_prompt,
+            "<|im_start|>user<|vision_start|><0.5 seconds>"
+            + group
+            + "<2.5 seconds>"
+            + group
+            + "<|vision_end|><|im_end|>",
+        )
+
+        self.assertEqual(batch["image_grid_thw"].tolist(), [[1, 6, 4]])
+        self.assertEqual(batch["pixel_values"].shape, (24, 3 * 2 * 2 * 2))
+        self.assertEqual(batch["video_grid_thw"].tolist(), [[2, 2, 4]])
+        self.assertEqual(batch["pixel_values_videos"].shape, (16, 3 * 2 * 2 * 2))
+        self.assertEqual(batch["input_ids"].shape, (3, 9))
+        self.assertEqual(batch["attention_mask"].sum(axis=1).tolist(), [3, 9, 3])
+        self.assertEqual(batch["input_ids"][0, 2].item(), 59)
+        self.assertEqual(batch["input_ids"][0, 3].item(), 0)
+
+        with self.assertRaises(ValueError):
+            processor.prepare_embedding_inputs({"text": "a", "image": frames[0]})
+
+    def test_qwen3_5_model_process_matryoshka(self):
+        model = self._qwen3_5_model()
+
+        class DummyProcessor:
+            def prepare_embedding_inputs(self, inputs, **kwargs):
+                del inputs, kwargs
+                return {"input_ids": mx.array([[1, 2, 59], [3, 4, 59]], dtype=mx.int32)}
+
+        full = model.process([{"text": "a"}, {"text": "b"}], processor=DummyProcessor())
+        short = model.process(
+            [{"text": "a"}, {"text": "b"}], processor=DummyProcessor(), dimension=4
+        )
+
+        self.assertEqual(full.shape, (2, 16))
+        self.assertEqual(short.shape, (2, 4))
+        self.assertTrue(mx.allclose(mx.linalg.norm(short, axis=-1), mx.ones((2,))))
+        expected = full[:, :4] / mx.linalg.norm(full[:, :4], axis=-1, keepdims=True)
+        self.assertTrue(mx.allclose(short, expected, atol=1e-5))
+        with self.assertRaises(ValueError):
+            model.process([{"text": "a"}], processor=DummyProcessor(), dimension=5)
 
 
 if __name__ == "__main__":
