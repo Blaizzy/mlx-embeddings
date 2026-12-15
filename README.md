@@ -19,6 +19,7 @@ MLX-Embeddings supports a variety of model architectures for text embedding task
 - ModernBERT (modernized bidirectional encoder-only Transformer model)
 - Qwen3 (Qwen3's embedding model)
 - Qwen3-VL (multimodal Qwen3-VL embedding and reranking model)
+- Qwen3.5 (omni Qwen3.5 embedding models, e.g. Tencent WeMM-Embedding-Omni: text, image, video, audio and mixed inputs)
 - Llama Bidirectional (Llama-based bidirectional embedding models, e.g. NVIDIA NV-Embed)
 - Llama Nemotron VL (multimodal vision-language embedding model with SigLIP vision + bidirectional Llama)
 - OpenAI Privacy Filter (bidirectional GPT-OSS variant for PII token classification with sparse MoE, GQA + attention sinks, and YARN RoPE)
@@ -102,6 +103,65 @@ scores = model.process(inputs, processor=processor)
 mx.eval(scores)
 print(scores.shape)  # (3,)
 print(scores)
+```
+
+### WeMM-Embedding-Omni (Qwen3.5)
+
+[Tencent's WeMM-Embedding-Omni](https://huggingface.co/tencent/WeMM-Embedding-Omni-0.9B) puts text, images, video and audio into one 1024-dimensional space. The checkpoint loads as is (`model_type: qwen3_5`), audio tower included. Each input is a dict, like the arguments of Tencent's processor:
+
+- `{"text": ..., "instruction": ...}`: a text query (with its task instruction) or document
+- `{"image": ..., "text": ...}`: an image (path, URL, PIL image or array), optionally with a caption
+- `{"video": "clip.mp4"}`: frames decoded at 1 fps (up to 64); `{"video": [frames], "fps": 1.0}` takes frames you already sampled
+- `{"video": "clip.mp4", "use_audio_in_video": True}`: the frames plus the clip's own soundtrack; `{"video": "clip.mp4", "audio": "voice.wav"}` uses a separate soundtrack
+- `{"audio": ...}`: a file (wav, mp3, flac, m4a, ...; up to 360 s), a mono 16 kHz array, or `(array, sample_rate)`
+- `{"messages": [{"role": "user", "content": [...]}]}`: text interleaved with any number of images, videos and audio clips, and system turns
+
+Audio and video files are decoded with `soundfile` and `av`: `pip install "mlx-embeddings[audio]"`. Arrays and lists of frames need neither. Tencent pins `av==13.1.0`; newer PyAV builds ship a newer FFmpeg that converts and scales frames slightly differently (with av 19.1, video-with-soundtrack embeddings moved by up to 0.013 cosine).
+
+```python
+import mlx.core as mx
+from mlx_embeddings import load
+
+model, processor = load("tencent/WeMM-Embedding-Omni-0.9B")
+
+queries = model.process(
+    [
+        {
+            "text": "A woman playing with her dog on a beach at sunset.",
+            "instruction": "Find the image, video or sound that matches this description",
+        }
+    ],
+    processor=processor,
+)
+documents = model.process(
+    [
+        {"text": "A woman shares a joyful moment with her golden retriever on a sun-drenched beach at sunset."},
+        {"image": "https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen-VL/assets/demo.jpeg"},
+        {"video": "beach.mp4", "use_audio_in_video": True},
+        {"audio": "waves_and_barking.m4a"},
+        {
+            "messages": [
+                {
+                    "role": "user",
+                    "content": ["Photo", {"image": "dog.jpg"}, "and what it sounds like", {"audio": "bark.wav"}],
+                }
+            ]
+        },
+    ],
+    processor=processor,
+)
+
+similarity = queries @ documents.T
+mx.eval(similarity)
+print(documents.shape)  # (5, 1024)
+print(similarity)
+```
+
+The embeddings are Matryoshka-trained: pass `dimension=` (64, 128, 256 or 512) to keep a prefix and re-normalise it.
+
+```python
+small = model.process([{"text": "hello"}], processor=processor, dimension=256)
+print(small.shape)  # (1, 256)
 ```
 
 ### Single Item Embedding
