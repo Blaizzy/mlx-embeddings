@@ -19,6 +19,7 @@ MLX-Embeddings supports a variety of model architectures for text embedding task
 - ModernBERT (modernized bidirectional encoder-only Transformer model)
 - Qwen3 (Qwen3's embedding model)
 - Qwen3-VL (multimodal Qwen3-VL embedding and reranking model)
+- Qwen3.5 (multimodal Qwen3.5 embedding models, e.g. Tencent WeMM-Embedding-Omni: text, image and video)
 - Llama Bidirectional (Llama-based bidirectional embedding models, e.g. NVIDIA NV-Embed)
 - Llama Nemotron VL (multimodal vision-language embedding model with SigLIP vision + bidirectional Llama)
 - OpenAI Privacy Filter (bidirectional GPT-OSS variant for PII token classification with sparse MoE, GQA + attention sinks, and YARN RoPE)
@@ -102,6 +103,48 @@ scores = model.process(inputs, processor=processor)
 mx.eval(scores)
 print(scores.shape)  # (3,)
 print(scores)
+```
+
+### WeMM-Embedding-Omni (Qwen3.5)
+
+[Tencent's WeMM-Embedding-Omni](https://huggingface.co/tencent/WeMM-Embedding-Omni-0.9B) puts text, images and video into one 1024-dimensional space. The checkpoint loads as is (`model_type: qwen3_5`); the audio tower it ships with is not used, so audio inputs are not supported. Each input is one of `text` (with an optional `instruction`), `image`, or `video` (frames sampled at 1 fps, up to 64).
+
+```python
+import mlx.core as mx
+from mlx_embeddings import load
+
+model, processor = load("tencent/WeMM-Embedding-Omni-0.9B")
+
+queries = model.process(
+    [
+        {
+            "text": "A woman playing with her dog on a beach at sunset.",
+            "instruction": "Find the image or video that matches this description",
+        }
+    ],
+    processor=processor,
+)
+documents = model.process(
+    [
+        {"text": "A woman shares a joyful moment with her golden retriever on a sun-drenched beach at sunset."},
+        {"image": "https://qianwen-res.oss-cn-beijing.aliyuncs.com/Qwen-VL/assets/demo.jpeg"},
+        # A clip as frames sampled at 1 fps (paths, PIL images or HxWx3 uint8 arrays).
+        {"video": [f"clip/frame_{i:02d}.png" for i in range(8)], "fps": 1.0},
+    ],
+    processor=processor,
+)
+
+similarity = queries @ documents.T
+mx.eval(similarity)
+print(documents.shape)  # (3, 1024)
+print(similarity)
+```
+
+The embeddings are Matryoshka-trained: pass `dimension=` (64, 128, 256 or 512) to keep a prefix and re-normalise it.
+
+```python
+small = model.process([{"text": "hello"}], processor=processor, dimension=256)
+print(small.shape)  # (1, 256)
 ```
 
 ### Single Item Embedding
