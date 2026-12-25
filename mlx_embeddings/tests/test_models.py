@@ -561,6 +561,31 @@ class TestModels(unittest.TestCase):
             mx.allclose(mx.linalg.norm(outputs.text_embeds, axis=-1), mx.ones((1,)))
         )
 
+    def test_qwen3_vl_positions_are_local_to_each_request(self):
+        from mlx_embeddings.models import qwen3_vl
+
+        config = qwen3_vl.ModelArgs.from_dict(self._qwen3_vl_variant_config("qwen3_vl"))
+        model = qwen3_vl.Model(config)
+        first = mx.array([[1, 2, 3, 4], [0, 0, 2, 3]])
+        model(input_ids=first, attention_mask=(first != 0).astype(mx.int32))
+
+        # Precomputed embeddings bypass get_input_embeddings, which used to
+        # clear the previous batch's positions in older mlx-vlm versions.
+        ids = mx.array([[4, 5, 6]])
+        mask = mx.ones_like(ids)
+        inputs = model.language_model.model.embed_tokens(ids)
+        positions, _ = model.language_model.get_rope_index(ids, attention_mask=mask)
+        expected = model(
+            input_ids=ids,
+            attention_mask=mask,
+            inputs_embeds=inputs,
+            position_ids=positions,
+        )
+        actual = model(input_ids=ids, attention_mask=mask, inputs_embeds=inputs)
+        self.assertEqual(actual.text_embeds.shape, (1, 16))
+        self.assertTrue(mx.allclose(actual.text_embeds, expected.text_embeds).item())
+        self.assertTrue(mx.allclose(actual.scores, expected.scores).item())
+
     def test_qwen3_vl_model_multimodal(self):
         from mlx_embeddings.models import qwen3_vl
 

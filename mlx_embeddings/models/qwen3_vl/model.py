@@ -54,6 +54,7 @@ def compute_qwen3_vl_hidden_states(
 
     visual_pos_masks = None
     deepstack_visual_embeds = None
+    input_position_ids = None
 
     if inputs_embeds is None:
         input_embeddings = model.get_input_embeddings(
@@ -64,13 +65,11 @@ def compute_qwen3_vl_hidden_states(
             mask=attention_mask,
         )
         inputs_embeds = input_embeddings.inputs_embeds
+        input_position_ids = getattr(input_embeddings, "position_ids", None)
         visual_pos_masks = input_embeddings.visual_pos_masks
         deepstack_visual_embeds = input_embeddings.deepstack_visual_embeds
 
     language_model = model.language_model
-    if pixel_values is not None:
-        language_model._rope_deltas = None
-        language_model._position_ids = None
 
     rope_mask = attention_mask
     model_mask = attention_mask
@@ -83,22 +82,19 @@ def compute_qwen3_vl_hidden_states(
         model_mask = causal_mask[None, None, :, :] & key_mask & query_mask
     if attention_mask is not None and attention_mask.shape[-1] != input_ids.shape[-1]:
         rope_mask = None
+        input_position_ids = None
 
     if position_ids is None and (rope_mask is None or rope_mask.ndim == 2):
-        if (
-            language_model._position_ids is not None
-            and language_model._position_ids.shape[-1] >= input_ids.shape[-1]
-        ):
-            position_ids = language_model._position_ids[:, :, : input_ids.shape[-1]]
-        else:
-            position_ids, rope_deltas = language_model.get_rope_index(
+        # Positions depend on this request's padding and media layout. Newer
+        # mlx-vlm versions return them with the current input embeddings.
+        position_ids = input_position_ids
+        if position_ids is None:
+            position_ids, _ = language_model.get_rope_index(
                 input_ids,
                 image_grid_thw=image_grid_thw,
                 video_grid_thw=video_grid_thw,
                 attention_mask=rope_mask,
             )
-            language_model._rope_deltas = rope_deltas
-            language_model._position_ids = position_ids
 
     return language_model.model(
         input_ids,
