@@ -332,42 +332,14 @@ class ModernBertModel(nn.Module):
         }
 
     def _update_attention_mask(self, attention_mask):
-        dtype = attention_mask.dtype
-        batch_size, seq_len = attention_mask.shape
+        # Boolean SDPA masks avoid overflowing additive bias to -inf in float16
+        # when a padded query has no visible keys in its local window.
+        global_mask = attention_mask[:, None, None, :] == 1
+        positions = mx.arange(attention_mask.shape[1])
+        distance = mx.abs(positions[:, None] - positions[None, :])
+        local_mask = distance <= self.config.local_attention // 2
 
-        additive_mask = mx.where(attention_mask == 1, 0.0, -1e9)
-        additive_mask = additive_mask[:, None, None, :]
-
-        # Create the causal mask for global attention
-        # (1, 1, seq_len, seq_len)
-        global_attention_mask = mx.broadcast_to(
-            additive_mask, (batch_size, 1, seq_len, seq_len)
-        )
-
-        # Create position indices for sliding window
-        rows = mx.arange(seq_len)
-        rows = rows[None, :]  # (1, seq_len)
-        # Calculate position-wise distances
-        distance = mx.abs(rows - rows.T)  # (seq_len, seq_len)
-
-        # Create sliding window mask using mx.where
-        window_mask = mx.where(
-            distance <= (self.config.local_attention // 2),
-            mx.ones_like(distance),
-            mx.zeros_like(distance),
-        )
-
-        # Expand dimensions using None indexing
-        window_mask = window_mask[None, None, :, :]  # (1, 1, seq_len, seq_len)
-
-        # Broadcast to match batch size
-        window_mask = mx.broadcast_to(window_mask, global_attention_mask.shape)
-
-        # Creating sliding window attention mask
-        # Replacing non-window positions with large negative value
-        sliding_window_mask = mx.where(window_mask, global_attention_mask, -1e9)
-
-        return global_attention_mask.astype(dtype), sliding_window_mask.astype(dtype)
+        return global_mask, global_mask & local_mask
 
 
 class ModernBertPredictionHead(nn.Module):

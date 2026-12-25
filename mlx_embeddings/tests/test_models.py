@@ -325,6 +325,37 @@ class TestModels(unittest.TestCase):
             text_embeds_is_sequence=False,
         )
 
+    def test_modernbert_padded_batch_matches_single_embedding(self):
+        from mlx_embeddings.models import modernbert
+
+        config = modernbert.ModelArgs(
+            architectures=["ModernBertModel"],
+            model_type="modernbert",
+            hidden_size=128,
+            num_hidden_layers=4,
+            intermediate_size=192,
+            num_attention_heads=2,
+            max_position_embeddings=256,
+            vocab_size=64,
+        )
+        model = modernbert.Model(config)
+        model.set_dtype(mx.float16)
+        model.eval()
+
+        # The short sequence leaves entire local attention windows in padding.
+        short = mx.array([[1, 2, 3, 4, 5]])
+        single = model(short, attention_mask=mx.ones_like(short)).text_embeds
+        length = 128
+        batch = mx.stack(
+            [mx.pad(short[0], (0, length - short.shape[1])), mx.arange(length) % 63 + 1]
+        )
+        for dtype in (mx.int32, mx.bool_):
+            with self.subTest(dtype=dtype):
+                mask = (batch != 0).astype(dtype)
+                embeddings = model(batch, attention_mask=mask).text_embeds
+                self.assertTrue(mx.all(mx.isfinite(embeddings)).item())
+                self.assertTrue(mx.allclose(embeddings[0], single[0], atol=2e-3).item())
+
     def test_siglip_model(self):
         from mlx_embeddings.models import siglip
 
