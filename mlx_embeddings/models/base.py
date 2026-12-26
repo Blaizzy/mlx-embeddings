@@ -39,6 +39,9 @@ class ViTModelOutput:
 
 
 def normalize_embeddings(embeddings, p=2, axis=-1, keepdims=True, eps=1e-9):
-    return embeddings / mx.maximum(
-        mx.linalg.norm(embeddings, ord=p, axis=axis, keepdims=keepdims), eps
-    )
+    # Avoid rounding the bfloat16 norm or losing the default epsilon in float16.
+    low_precision = embeddings.dtype in (mx.float16, mx.bfloat16)
+    values = embeddings.astype(mx.float32) if low_precision else embeddings
+    norm = mx.linalg.norm(values, ord=p, axis=axis, keepdims=keepdims)
+    normalized = values / mx.maximum(norm, eps)
+    return normalized.astype(embeddings.dtype) if low_precision else normalized
