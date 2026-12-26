@@ -126,6 +126,23 @@ class TestNormalizeEmbeddings:
         expected = mx.zeros((2, 3))
         np.testing.assert_allclose(normalized.tolist(), expected.tolist(), rtol=1e-5)
 
+    def test_bfloat16_normalization_rounds_only_the_result(self):
+        values = np.array([[1.0, 2.0, 4.0, 8.0]], dtype=np.float32)
+        normalized = normalize_embeddings(mx.array(values, dtype=mx.bfloat16))
+        expected = mx.array(values / np.linalg.norm(values), dtype=mx.bfloat16)
+
+        assert normalized.dtype == mx.bfloat16
+        np.testing.assert_array_equal(normalized.tolist(), expected.tolist())
+
+    def test_float16_normalization_handles_zero_and_large_vectors(self):
+        embeddings = mx.array([[0, 0], [300, 400]], dtype=mx.float16)
+        normalized = normalize_embeddings(embeddings)
+
+        assert normalized.dtype == mx.float16
+        np.testing.assert_allclose(
+            normalized.tolist(), [[0.0, 0.0], [0.6, 0.8]], rtol=5e-4
+        )
+
 
 class TestTokenizerWrapper:
     def test_call_forwards_to_underlying_tokenizer(self):
